@@ -3,7 +3,7 @@ import json
 
 from runtime.errors import BusinessError
 
-from domain import briefs, plates, rights, search
+from domain import briefs, plates, reservations, rights, search
 from domain.inputs import edges, now, pack, ref, sha
 
 
@@ -28,9 +28,13 @@ def sign(conn, body, _role):
     if conn.execute("SELECT 1 FROM publishing_packets WHERE request=?", (desired["code"],)).fetchone():
         raise BusinessError("A publication packet has already been signed for this brief", code="brief_fixed")
     chosen = selection(body)
+    held = reservations.gate(conn, persisted["code"])
     components, grants, kinds = [], set(), set()
     for board, cell in chosen:
-        segment, permission, _ = search.fresh_selection(conn, persisted, (board, cell))
+        if held is None:
+            segment, permission, _ = search.fresh_selection(conn, persisted, (board, cell))
+        else:
+            segment, permission, _, _ = search.allowed_selection(conn, persisted, (board, cell))
         physical = plates.version(conn, board, segment["revision"])
         components.append({"plate": board, "revision": segment["revision"], "section": cell,
                            "category": segment["category"], "reference": segment["reference_ref"],
@@ -40,6 +44,9 @@ def sign(conn, body, _role):
     lacking = sorted(set(desired["required_sections"]) - kinds)
     if lacking:
         raise BusinessError("Print plan lacks checked tactile sections: " + ", ".join(lacking), code="section_coverage")
+    reserved_grants = reservations.confirm(conn, held, desired["copies"], chosen)
+    if reserved_grants is not None:
+        grants = set(reserved_grants)
     bundle = {"request": desired["code"], "revision": desired["revision"], "copies": desired["copies"],
               "audience": desired["audience"], "bounds": list(edges(desired)), "evidence": components,
               "grant_codes": sorted(grants), "search_digest": persisted["fingerprint"]}
@@ -48,6 +55,8 @@ def sign(conn, body, _role):
                  (code, desired["code"], persisted["code"], pack(bundle), key, now(conn)))
     conn.executemany("INSERT INTO copy_consumptions VALUES (?,?,?)",
                      [(code, grant, desired["copies"]) for grant in sorted(grants)])
+    if held is not None:
+        reservations.mark_signed(conn, persisted["code"])
     return {"packet": code, "digest": key, **bundle}
 
 
@@ -112,8 +121,13 @@ def preflight(conn, body, _role):
             cover.add(item["category"])
             checked.append({"plate": selected[0], "section": selected[1], "status": "allowed", "grant": authorization["code"]})
     missing = sorted(set(requested["required_sections"]) - cover)
+    held = reservations.status(conn, stored["code"])
+    reserved = {(item["plate"], item["section"]) for item in held["sections"]} if held["state"] == "held" else None
+    matches = None if reserved is None else reserved == set(selection(body))
+    ready = (not missing and all(item["status"] == "allowed" for item in checked)
+             and held["state"] in {"none", "held"} and (matches is None or matches))
     return {"search": stored["code"], "uncovered_sections": missing, "checked": checked,
-            "ready": not missing and all(item["status"] == "allowed" for item in checked)}
+            "reservation": held, "matches_reserved": matches, "ready": ready}
 
 
 def evidence_check(conn, body, _role):

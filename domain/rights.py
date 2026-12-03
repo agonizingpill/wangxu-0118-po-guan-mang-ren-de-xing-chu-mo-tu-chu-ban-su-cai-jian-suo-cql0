@@ -1,7 +1,7 @@
 """Control requested region, current engraving and printed-copy budgets."""
 from runtime.errors import BusinessError
 
-from domain import plates
+from domain import plates, reservations
 from domain.inputs import AUDIENCES, choose, contains, edges, integer, now, ref, region
 
 
@@ -39,7 +39,7 @@ def uses(conn, key):
     ).fetchone()[0]
 
 
-def status(conn, grant, request, *, moment=None):
+def status(conn, grant, request, *, moment=None, copies=None, reserved=0):
     time = now(conn) if moment is None else moment
     reason = None
     if not grant["active"] or not grant["starts_at"] <= time < grant["ends_at"]:
@@ -50,8 +50,9 @@ def status(conn, grant, request, *, moment=None):
         reason = "audience_mismatch"
     elif not contains(edges(grant), edges(request)):
         reason = "copy_area"
-    free = grant["copy_cap"] - uses(conn, grant["code"])
-    if reason is None and free < request["copies"]:
+    wanted = request["copies"] if copies is None else copies
+    free = grant["copy_cap"] - uses(conn, grant["code"]) - reserved
+    if reason is None and free < wanted:
         reason = "copy_quota"
     return {"grant": grant["code"], "allowed": reason is None, "failure": reason, "remaining": free}
 
@@ -64,16 +65,17 @@ def candidates(conn, board, request):
     results = []
     for row in grants:
         permission = dict(row)
-        checked = status(conn, permission, request)
+        held = reservations.held_copies(conn, permission["code"])
+        checked = status(conn, permission, request, reserved=held)
         results.append({**checked, "permit_ref": permission["permit_ref"]})
     return results
 
 
-def valid_exact(conn, key, board, request):
+def valid_exact(conn, key, board, request, *, copies=None, reserved=0):
     grant = permit(conn, key)
     if (grant["plate"],grant["revision"]) != (board["plate"],board["revision"]):
         raise BusinessError("Copy permission is for a different engraving", code="permission_board")
-    report = status(conn, grant, request)
+    report = status(conn, grant, request, copies=copies, reserved=reserved)
     if not report["allowed"]:
         raise BusinessError("Current grant does not cover this physical crop, period or quota", code=report["failure"])
     return grant
@@ -87,7 +89,8 @@ def revoke(conn, body, _role):
     evidence = ref(body, "event_ref")
     conn.execute("UPDATE copy_grants SET active=0 WHERE code=?", (key,))
     conn.execute("INSERT INTO copy_events VALUES (?,?,'revoked',?)", (key, evidence, now(conn)))
-    return {"grant": key, "revoked": True, "proof": evidence}
+    released = reservations.release_for_grant(conn, key, "permission_inactive")
+    return {"grant": key, "revoked": True, "proof": evidence, "released_holds": released}
 
 
 def audit(conn, body, _role):
@@ -126,7 +129,7 @@ def preview(conn, body, _role):
     proposed = dict(zip(("left_edge", "bottom_edge", "right_edge", "top_edge"), outline, strict=True))
     proposed["audience"] = choose(body, "audience", AUDIENCES)
     proposed["copies"] = integer(body, "copies", 1, 5000)
-    found = status(conn, permission, proposed)
+    found = status(conn, permission, proposed, reserved=reservations.held_copies(conn, key))
     return {**found, "plate": permission["plate"], "edition": permission["revision"],
             "requested_bounds": list(outline), "permission_bounds": list(edges(permission))}
 
@@ -152,6 +155,8 @@ def available_on(conn, body, _role):
     usable = []
     for grant in rows:
         if grant["active"] and grant["starts_at"] <= moment < grant["ends_at"]:
+            held = reservations.held_copies(conn, grant["code"])
             usable.append({"grant": grant["code"], "expires_at": grant["ends_at"],
-                           "available_copies": grant["copy_cap"] - uses(conn, grant["code"])})
+                           "held_copies": held,
+                           "available_copies": grant["copy_cap"] - uses(conn, grant["code"]) - held})
     return {"plate": board["code"], "revision": board["revision"], "audience": audience, "current": usable}

@@ -3,6 +3,7 @@ import json
 
 from runtime.errors import BusinessError
 
+from domain import reservations
 from domain.inputs import CATEGORIES, choose, edges, integer, pack, ref, region, text
 
 
@@ -56,7 +57,9 @@ def recut(conn, body, _role):
     unbound = conn.execute(
         "SELECT count(*) FROM copy_grants WHERE plate=? AND revision<? AND active=1", (code, updated),
     ).fetchone()[0]
-    return {"plate": code, "revision": updated, "serial": physical, "outdated_grants": unbound}
+    released = reservations.release_for_plate(conn, code, "plate_recut")
+    return {"plate": code, "revision": updated, "serial": physical, "outdated_grants": unbound,
+            "released_holds": released}
 
 
 def tags(body):

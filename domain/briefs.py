@@ -3,6 +3,7 @@ import json
 
 from runtime.errors import BusinessError
 
+from domain import reservations
 from domain.inputs import AUDIENCES, CATEGORIES, RECT, choose, edges, integer, pack, ref, region, text
 
 
@@ -70,7 +71,8 @@ def improve(conn, body, _role):
         (title, audience, copies, prior + 1, pack(required), *bounds, key),
     )
     revision_evidence(conn, key, prior + 1, title, audience, copies, required, bounds, proof)
-    return request(conn, key)
+    released = reservations.release_for_request(conn, key, "brief_revised")
+    return {**request(conn, key), "released_holds": released}
 
 
 def current(conn, key, expected):

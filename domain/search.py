@@ -7,7 +7,7 @@ from unicodedata import normalize
 
 from runtime.errors import BusinessError
 
-from domain import briefs, plates, rights
+from domain import briefs, plates, reservations, rights
 from domain.inputs import contains, edges, intersect, now, pack, ref, sha, text
 
 TOKEN = re.compile(r"[a-z0-9]+|[\u3400-\u9fff]+", re.I)
@@ -53,12 +53,12 @@ def screen(conn, request, reference):
     if not contains(scope, climate):
         return None, "partial_panel"
     supported = rights.candidates(conn, reference, request)
-    selected = next((item for item in supported if item["allowed"]), None)
-    if not selected:
+    chosen = next((item for item in supported if item["allowed"]), None)
+    if not chosen:
         active_failure = next((row["failure"] for row in supported if row["failure"] in {"copy_area", "copy_quota"}), None)
         reason = active_failure or (supported[0]["failure"] if supported else "no_permission")
         return None, reason
-    return selected, None
+    return chosen, None
 
 
 def run(conn, body, _role):
@@ -66,12 +66,14 @@ def run(conn, body, _role):
     latest = briefs.request(conn, request_key)
     label = ref(body, "search")
     query = text(body, "query", 2)
+    reservations.settle(conn)
     ranked = rank_fields(plates.active_sections(conn), query)
-    candidates, rejected = [], Counter()
+    candidates, rejected, blocked = [], Counter(), {}
     for entry, matches, keywords in ranked:
         permit, reason = screen(conn, latest, entry)
         if reason:
             rejected[reason] += 1
+            blocked.setdefault(entry["category"], Counter())[reason] += 1
             continue
         ratio = intersect(edges(latest),edges(entry)) / (
             (entry["right_edge"]-entry["left_edge"]) * (entry["top_edge"]-entry["bottom_edge"])
@@ -83,10 +85,13 @@ def run(conn, body, _role):
     candidates = sorted(candidates, key=lambda row: (-row["score"], row["plate"], row["section"]))[:18]
     report = {"results": candidates, "excluded": dict(rejected)}
     fingerprint = sha([request_key, latest["revision"], query, report])
+    if conn.execute("SELECT 1 FROM material_searches WHERE code=?", (label,)).fetchone():
+        raise BusinessError("A search already exists for this reference", code="search_repeat")
     conn.execute("INSERT INTO material_searches VALUES (?,?,?,?,?,?,?)",
                  (label, request_key, latest["revision"], query, pack(report), fingerprint, now(conn)))
+    reservation = reservations.create(conn, label, latest, candidates, blocked)
     return {"search": label, "request": request_key, "request_revision": latest["revision"],
-            "fingerprint": fingerprint, **report}
+            "fingerprint": fingerprint, "reservation": reservation, **report}
 
 
 def recorded(conn, key, *, verify=True):
@@ -115,8 +120,24 @@ def fresh_selection(conn, snapshot, key):
     slot = plates.get_section(conn, chosen["plate"], chosen["revision"], chosen["section"])
     if not contains(edges(slot),edges(request)):
         raise BusinessError("The stored tactile section cannot cover the required printing crop", code="partial_panel")
-    permission = rights.valid_exact(conn, chosen["grant"], slot, request)
+    permission = rights.valid_exact(conn, chosen["grant"], slot, request, copies=request["copies"],
+                                    reserved=reservations.held_copies(conn, chosen["grant"],
+                                                                      exclude=snapshot["code"]))
     return slot, permission, request
+
+
+def allowed_selection(conn, snapshot, key):
+    """Fresh check for a section inside a still-held reservation group."""
+    slot, permission, request = fresh_selection(conn, snapshot, key)
+    state = reservations.status(conn, snapshot["code"], refresh=False)
+    if state["state"] != reservations.HELD:
+        reservations.status(conn, snapshot["code"])
+        raise BusinessError("The search reservation is no longer held", code="reservation_released")
+    reserved = {(item["plate"], item["section"]) for item in state["sections"]}
+    if (slot["plate"], slot["code"]) not in reserved:
+        raise BusinessError("The reserved tactile combination does not include this section",
+                            code="reservation_selection")
+    return slot, permission, request, state
 
 
 def detail(conn, body, _role):
@@ -131,14 +152,16 @@ def detail(conn, body, _role):
             degraded[failure.code] += 1
         else:
             output.append(result)
+    reservation = reservations.status(conn, snapshot["code"])
     return {"search": snapshot["code"], "request": request["code"], "original_count": len(snapshot["matches"]["results"]),
-            "available": output, "invalidated": dict(degraded)}
+            "available": output, "invalidated": dict(degraded), "reservation": reservation}
 
 
 def verify_digest(conn, body, _role):
     stored = recorded(conn, ref(body, "search"), verify=False)
     return {"search": stored["code"], "matches_digest": stored["intact"],
-            "head_revision": briefs.request(conn, stored["request"])["revision"]}
+            "head_revision": briefs.request(conn, stored["request"])["revision"],
+            "reservation": reservations.status(conn, stored["code"])}
 
 
 def coverage(conn, body, _role):

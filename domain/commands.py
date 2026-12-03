@@ -41,4 +41,8 @@ OPERATIONS = {
     "packet.reprint_rights": (publication.next_run, WORK),
 }
 
-NO_REPLAY = {name for name in OPERATIONS if name.startswith(("search.", "packet.", "permit."))}
+NO_REPLAY = {
+    "search.view", "search.digest", "search.coverage",
+    "packet.view", "packet.status", "packet.copies", "packet.evidence", "packet.reprint_rights",
+    "permit.audit", "permit.summary", "permit.check", "permit.prints", "permit.available",
+}
